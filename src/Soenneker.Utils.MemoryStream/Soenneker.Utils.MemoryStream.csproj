@@ -47,6 +47,6 @@
         <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.147" />
         <PackageReference Include="Soenneker.Extensions.String" Version="11.0.844" />
         <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
-        <PackageReference Include="Soenneker.Utils.AsyncSingleton" Version="11.0.913" />
+        <PackageReference Include="Soenneker.Utils.AsyncSingleton" Version="11.0.914" />
     </ItemGroup>
 </Project>
