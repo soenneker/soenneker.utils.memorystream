@@ -222,6 +222,21 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
     private async ValueTask<byte[]> GetBytesFromNonMemoryStream(Stream stream, CancellationToken cancellationToken)
     {
         int initialSize = GetRemainingSizeHint(stream);
+        byte[]? prefix = null;
+        if (initialSize > 0 && initialSize <= Array.MaxLength && stream.GetType() == typeof(FileStream))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            byte[] bytes = GC.AllocateUninitializedArray<byte>(initialSize);
+            int read = await stream.ReadAtLeastAsync(bytes, initialSize, throwOnEndOfStream: false, cancellationToken).NoSync();
+            if (read < initialSize)
+                return bytes.AsSpan(0, read).ToArray();
+
+            if (stream.Position >= stream.Length)
+                return bytes;
+
+            // A concurrent append extended the file. Retain the prefix and consume the rest to EOF.
+            prefix = bytes;
+        }
 
         RecyclableMemoryStreamManager mgr = await GetManager(cancellationToken)
             .NoSync();
@@ -230,6 +245,8 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
 
         try
         {
+            if (prefix is not null)
+                buffer.Write(prefix);
             await stream.CopyToAsync(buffer, cancellationToken)
                         .NoSync();
 

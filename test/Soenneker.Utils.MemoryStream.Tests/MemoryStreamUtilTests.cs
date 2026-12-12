@@ -18,6 +18,25 @@ public class MemoryStreamUtilTests
     }
 
     [Test]
+    public async ValueTask FileReadStartsAtCurrentPositionAndLeavesOpen(CancellationToken cancellationToken)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            await System.IO.File.WriteAllBytesAsync(path, new byte[] { 1, 2, 3, 4 }, cancellationToken);
+            await using var file = System.IO.File.OpenRead(path);
+            file.Position = 1;
+            byte[] result = await _util.GetBytesFromStream(file, keepOpen: true, cancellationToken);
+            result.Should().Equal((byte)2, (byte)3, (byte)4);
+            file.Position.Should().Be(4);
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
     public async ValueTask GetManager_ShouldReturnRecyclableMemoryStreamManager(CancellationToken cancellationToken)
     {
         RecyclableMemoryStreamManager manager = await _util.GetManager(cancellationToken: cancellationToken);
