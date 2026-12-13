@@ -7,6 +7,7 @@ using System;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -313,9 +314,6 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
     {
         RecyclableMemoryStreamManager mgr = GetManagerSync(cancellationToken);
 
-        if (chars.Length == 0)
-            return mgr.GetStream();
-
         return GetStreamFromChars(mgr, chars);
     }
 
@@ -325,29 +323,34 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         if (charsSpan.Length == 0)
             return mgr.GetStream();
 
-        // Reserve the block list once, without setting Length or clearing/copying the payload.
-        RecyclableMemoryStream ms = mgr.GetStream(tag: null, requiredSize: _utf8.GetByteCount(charsSpan));
+        // The character count is a lower bound. For large inputs that start with
+        // non-ASCII text, size the block list up front to avoid repeated growth.
+        int size = charsSpan.Length;
+        if (size > mgr.Settings.BlockSize / 3 && !System.Text.Ascii.IsValid(charsSpan[..Math.Min(size, 128)]))
+            size = _utf8.GetByteCount(charsSpan);
+
+        RecyclableMemoryStream ms = mgr.GetStream(tag: null, requiredSize: size);
 
         try
         {
-            Span<byte> boundaryBuffer = stackalloc byte[6];
+            Span<byte> boundaryBuffer = stackalloc byte[4];
             while (!charsSpan.IsEmpty)
             {
-                // Encode into the available block; a large size hint would rent a temporary contiguous buffer.
-                scoped Span<byte> destination = ms.GetSpan(1);
-                bool crossesBlock = destination.Length < 6;
-                if (crossesBlock)
-                    destination = boundaryBuffer;
-                int count = Math.Min(charsSpan.Length, Math.Min(32768, destination.Length / 3));
-                if (count < charsSpan.Length && char.IsHighSurrogate(charsSpan[count - 1]))
-                    count--;
-
-                int written = _utf8.GetBytes(charsSpan[..count], destination);
-                if (crossesBlock)
-                    ms.Write(destination[..written]);
+                Span<byte> destination = ms.GetSpan(1);
+                // A four-byte scalar might straddle the next block. Write through
+                // the stream only at such boundaries, keeping all other writes direct.
+                if (destination.Length < 4)
+                {
+                    Utf8.FromUtf16(charsSpan, boundaryBuffer, out int consumed, out int written);
+                    ms.Write(boundaryBuffer[..written]);
+                    charsSpan = charsSpan[consumed..];
+                }
                 else
+                {
+                    Utf8.FromUtf16(charsSpan, destination, out int consumed, out int written);
                     ms.Advance(written);
-                charsSpan = charsSpan[count..];
+                    charsSpan = charsSpan[consumed..];
+                }
             }
             ms.Position = 0;
             return ms;
