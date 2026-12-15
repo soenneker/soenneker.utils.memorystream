@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 
 namespace Soenneker.Utils.MemoryStream.Tests;
 
-public class MemoryStreamUtilTests
+public class MemoryStreamUtilTests : System.IAsyncDisposable
 {
     private readonly MemoryStreamUtil _util;
 
@@ -723,4 +723,6 @@ public class MemoryStreamUtilTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => _util.GetBytesFromStream(invalidStream, cancellationToken: cancellationToken).AsTask());
     }
 
+
+    public ValueTask DisposeAsync() => _util.DisposeAsync();
 }
