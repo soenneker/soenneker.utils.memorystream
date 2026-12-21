@@ -46,4 +46,35 @@ public class SegmentedStreamRegressionTests
         fromSpan.ToArray().Should().Equal(expected);
         util.GetManagerSync(cancellationToken: cancellationToken).LargePoolInUseSize.Should().Be(0);
     }
+
+    [Test]
+    public async ValueTask ReadOnlyBytesAreConsumedFromTheCurrentPosition()
+    {
+        await using var util = new MemoryStreamUtil();
+        byte[] source = [1, 2, 3, 4, 5];
+        using Stream stream = util.GetReadOnly(source.AsMemory(1, 3));
+        stream.Position = 1;
+        byte[] bytes = await util.GetBytesFromStream(stream, keepOpen: true);
+        source[2] = 99;
+        bytes.Should().Equal(3, 4);
+        stream.Position.Should().Be(3);
+        (await util.GetBytesFromStream(stream)).Should().BeEmpty();
+        stream.CanRead.Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments(131071)]
+    [Arguments(131072)]
+    [Arguments(131073)]
+    [Arguments(300001)]
+    public async ValueTask ReadOnlyTextPreservesUtf8AcrossChunks(int length)
+    {
+        await using var util = new MemoryStreamUtil();
+        string value = new string('x', length) + "\U0001F680\u00E9";
+        using Stream stream = util.GetReadOnly(value);
+        stream.ReadByte().Should().Be((int)'x');
+        byte[] bytes = await util.GetBytesFromStream(stream, keepOpen: true);
+        bytes.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(value[1..])).Should().BeTrue();
+        stream.ReadByte().Should().Be(-1);
+    }
 }

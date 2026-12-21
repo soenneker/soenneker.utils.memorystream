@@ -4,6 +4,7 @@ using Microsoft.IO;
 using Soenneker.Utils.AsyncSingleton;
 using Soenneker.Utils.MemoryStream.Abstract;
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -126,16 +127,59 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
     private static System.IO.MemoryStream GetStreamFromString(RecyclableMemoryStreamManager mgr, string str) =>
         GetStreamFromChars(mgr, str.AsSpan());
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ValueTask<byte[]> GetBytesFromStream(Stream stream, bool keepOpen = false, CancellationToken cancellationToken = default)
     {
-        if (keepOpen && stream is System.IO.MemoryStream memory && memory.GetType() == typeof(System.IO.MemoryStream) &&
-            memory.CanRead && memory.Position <= memory.Length)
-            return ValueTask.FromResult(GetBytesFromMemoryStream(memory));
+        if (stream is not null && stream.GetType() == typeof(System.IO.MemoryStream))
+        {
+            var memory = (System.IO.MemoryStream)stream;
+            if (memory.CanRead)
+            {
+                long position = memory.Position;
+                if (position <= memory.Length)
+                {
+                    if (!keepOpen)
+                        return CopyAndClose(memory, (int)position);
+
+                    return ValueTask.FromResult(position == 0 ? memory.ToArray() : CopyRemaining(memory, (int)position));
+                }
+            }
+        }
 
         return ReadAndDispose(stream, keepOpen, cancellationToken);
     }
 
-    private async ValueTask<byte[]> ReadAndDispose(Stream stream, bool keepOpen, CancellationToken cancellationToken)
+    private static byte[] CopyRemaining(System.IO.MemoryStream memory, int position)
+    {
+        int remaining = (int)memory.Length - position;
+        if (remaining == 0)
+            return Array.Empty<byte>();
+
+        byte[] result = GC.AllocateUninitializedArray<byte>(remaining);
+        if (memory.TryGetBuffer(out ArraySegment<byte> segment))
+        {
+            segment.AsSpan(position).CopyTo(result);
+            return result;
+        }
+
+        try
+        {
+            memory.ReadExactly(result);
+            return result;
+        }
+        finally
+        {
+            memory.Position = position;
+        }
+    }
+
+    private static ValueTask<byte[]> CopyAndClose(System.IO.MemoryStream memory, int position)
+    {
+        using (memory)
+            return ValueTask.FromResult(position == 0 ? memory.ToArray() : CopyRemaining(memory, position));
+    }
+
+    private async ValueTask<byte[]> ReadAndDispose(Stream? stream, bool keepOpen, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
@@ -143,6 +187,18 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         {
             if (stream is System.IO.MemoryStream memStream)
                 return GetBytesFromMemoryStream(memStream);
+
+            if (stream is ReadOnlyMemoryStream { CanRead: true } readOnly && !cancellationToken.IsCancellationRequested)
+            {
+                // The sealed byte-backed stream has a fixed length and consumes its input.
+                long remaining = readOnly.Length - readOnly.Position;
+                if (remaining <= 0)
+                    return Array.Empty<byte>();
+
+                byte[] bytes = GC.AllocateUninitializedArray<byte>((int)remaining);
+                readOnly.ReadExactly(bytes);
+                return bytes;
+            }
 
             return await GetBytesFromNonMemoryStream(stream, cancellationToken)
                 .NoSync();
@@ -169,21 +225,14 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         if (remaining == 0)
             return Array.Empty<byte>();
 
-        if (pos64 == 0 && memStream.GetType() == typeof(System.IO.MemoryStream))
-            return memStream.ToArray();
-
         if (memStream is RecyclableMemoryStream recyclable)
         {
             byte[] result = GC.AllocateUninitializedArray<byte>(remaining);
-            try
-            {
-                recyclable.ReadExactly(result);
-                return result;
-            }
-            finally
-            {
-                recyclable.Position = pos64;
-            }
+            // SafeRead advances a local cursor without moving the stream's position.
+            if (recyclable.SafeRead(result, ref pos64) != remaining)
+                throw new EndOfStreamException();
+
+            return result;
         }
 
         if (memStream.TryGetBuffer(out ArraySegment<byte> seg))
@@ -254,6 +303,9 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         RecyclableMemoryStreamManager mgr = await GetManager(cancellationToken)
             .NoSync();
 
+        if (stream is StringStream text && !cancellationToken.CanBeCanceled)
+            return ReadText(text, mgr);
+
         System.IO.MemoryStream buffer = initialSize > 0 ? mgr.GetStream(tag: null, requiredSize: initialSize) : mgr.GetStream();
 
         try
@@ -274,6 +326,37 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         {
             await buffer.DisposeAsync()
                         .NoSync();
+        }
+    }
+
+    private static byte[] ReadText(StringStream text, RecyclableMemoryStreamManager manager)
+    {
+        // StringStream encodes synchronously and has no length hint. Only spill to
+        // a recyclable stream when the encoded text fills the scratch buffer.
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(128 * 1024);
+        try
+        {
+            int read = text.ReadAtLeast(chunk, chunk.Length, throwOnEndOfStream: false);
+            if (read == 0)
+                return Array.Empty<byte>();
+
+            if (read < chunk.Length)
+            {
+                byte[] result = GC.AllocateUninitializedArray<byte>(read);
+                chunk.AsSpan(0, read).CopyTo(result);
+                return result;
+            }
+
+            using RecyclableMemoryStream buffer = manager.GetStream();
+            buffer.Write(chunk);
+            while ((read = text.Read(chunk.AsSpan())) > 0)
+                buffer.Write(chunk, 0, read);
+
+            return buffer.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
         }
     }
 
