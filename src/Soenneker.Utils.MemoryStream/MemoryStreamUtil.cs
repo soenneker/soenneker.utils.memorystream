@@ -126,7 +126,16 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
     private static System.IO.MemoryStream GetStreamFromString(RecyclableMemoryStreamManager mgr, string str) =>
         GetStreamFromChars(mgr, str.AsSpan());
 
-    public async ValueTask<byte[]> GetBytesFromStream(Stream stream, bool keepOpen = false, CancellationToken cancellationToken = default)
+    public ValueTask<byte[]> GetBytesFromStream(Stream stream, bool keepOpen = false, CancellationToken cancellationToken = default)
+    {
+        if (keepOpen && stream is System.IO.MemoryStream memory && memory.GetType() == typeof(System.IO.MemoryStream) &&
+            memory.CanRead && memory.Position <= memory.Length)
+            return ValueTask.FromResult(GetBytesFromMemoryStream(memory));
+
+        return ReadAndDispose(stream, keepOpen, cancellationToken);
+    }
+
+    private async ValueTask<byte[]> ReadAndDispose(Stream stream, bool keepOpen, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
@@ -159,6 +168,9 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
 
         if (remaining == 0)
             return Array.Empty<byte>();
+
+        if (pos64 == 0 && memStream.GetType() == typeof(System.IO.MemoryStream))
+            return memStream.ToArray();
 
         if (memStream is RecyclableMemoryStream recyclable)
         {
