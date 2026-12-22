@@ -63,6 +63,34 @@ public class SegmentedStreamRegressionTests
     }
 
     [Test]
+    [Arguments(0)]
+    [Arguments(511)]
+    [Arguments(512)]
+    [Arguments(131583)]
+    [Arguments(131584)]
+    [Arguments(262143)]
+    [Arguments(2228224)]
+    public async ValueTask CancellableTextPreservesSplitCharacters(int length, CancellationToken cancellationToken)
+    {
+        await using var util = new MemoryStreamUtil();
+        string value = new string('x', length) + "\U0001F680\u00E9";
+        using Stream stream = util.GetReadOnly(value);
+        byte[] bytes = await util.GetBytesFromStream(stream, keepOpen: true, cancellationToken);
+        bytes.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(value)).Should().BeTrue();
+        stream.ReadByte().Should().Be(-1);
+    }
+
+    [Test]
+    public async ValueTask CancelledTextDoesNotConsumeInput()
+    {
+        await using var util = new MemoryStreamUtil();
+        using Stream stream = util.GetReadOnly("abc");
+        Func<Task> read = async () => await util.GetBytesFromStream(stream, keepOpen: true, new CancellationToken(true));
+        await read.Should().ThrowAsync<OperationCanceledException>();
+        stream.ReadByte().Should().Be((int)'a');
+    }
+
+    [Test]
     [Arguments(131071)]
     [Arguments(131072)]
     [Arguments(131073)]

@@ -303,8 +303,8 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         RecyclableMemoryStreamManager mgr = await GetManager(cancellationToken)
             .NoSync();
 
-        if (stream is StringStream text && !cancellationToken.CanBeCanceled)
-            return ReadText(text, mgr);
+        if (stream is StringStream text && (!cancellationToken.CanBeCanceled || ReferenceEquals(text.Encoding, _utf8)))
+            return ReadText(text, cancellationToken);
 
         System.IO.MemoryStream buffer = initialSize > 0 ? mgr.GetStream(tag: null, requiredSize: initialSize) : mgr.GetStream();
 
@@ -329,14 +329,14 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
         }
     }
 
-    private static byte[] ReadText(StringStream text, RecyclableMemoryStreamManager manager)
+    private static byte[] ReadText(StringStream text, CancellationToken cancellationToken)
     {
-        // StringStream encodes synchronously and has no length hint. Only spill to
-        // a recyclable stream when the encoded text fills the scratch buffer.
+        cancellationToken.ThrowIfCancellationRequested();
         byte[] chunk = ArrayPool<byte>.Shared.Rent(128 * 1024);
         try
         {
             int read = text.ReadAtLeast(chunk, chunk.Length, throwOnEndOfStream: false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (read == 0)
                 return Array.Empty<byte>();
 
@@ -347,16 +347,58 @@ public sealed class MemoryStreamUtil : IMemoryStreamUtil
                 return result;
             }
 
-            using RecyclableMemoryStream buffer = manager.GetStream();
-            buffer.Write(chunk);
-            while ((read = text.Read(chunk.AsSpan())) > 0)
-                buffer.Write(chunk, 0, read);
-
-            return buffer.ToArray();
+            return ReadLongText(text, chunk, cancellationToken);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
+    // Each block is encoded once and copied only into the final array. The caller owns the first block.
+    private static byte[] ReadLongText(StringStream text, byte[] first, CancellationToken cancellationToken)
+    {
+        byte[][] blocks = ArrayPool<byte[]>.Shared.Rent(16);
+        int count = 0;
+        int length = first.Length;
+        try
+        {
+            int read;
+            do
+            {
+                if (count == blocks.Length)
+                {
+                    byte[][] larger = ArrayPool<byte[]>.Shared.Rent(count * 2);
+                    blocks.CopyTo(larger, 0);
+                    ArrayPool<byte[]>.Shared.Return(blocks, clearArray: true);
+                    blocks = larger;
+                }
+
+                byte[] block = ArrayPool<byte>.Shared.Rent(first.Length);
+                blocks[count++] = block;
+                read = text.ReadAtLeast(block.AsSpan(0, first.Length), first.Length, throwOnEndOfStream: false);
+                cancellationToken.ThrowIfCancellationRequested();
+                length = checked(length + read);
+            } while (read == first.Length);
+
+            byte[] result = GC.AllocateUninitializedArray<byte>(length);
+            first.CopyTo(result.AsSpan());
+            int offset = first.Length;
+            for (int i = 0; i < count; i++)
+            {
+                int size = Math.Min(first.Length, length - offset);
+                blocks[i].AsSpan(0, size).CopyTo(result.AsSpan(offset));
+                offset += size;
+            }
+
+            return result;
+        }
+        finally
+        {
+            for (int i = 0; i < count; i++)
+                ArrayPool<byte>.Shared.Return(blocks[i]);
+
+            ArrayPool<byte[]>.Shared.Return(blocks, clearArray: true);
         }
     }
 
